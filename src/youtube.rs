@@ -1,8 +1,9 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Command;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoItem {
     pub id: String,
     pub title: String,
@@ -11,7 +12,11 @@ pub struct VideoItem {
 }
 
 fn yt_dlp_bin() -> &'static str {
-    if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" }
+    if cfg!(windows) {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    }
 }
 
 pub async fn fetch_source(url: &str) -> Result<(String, Vec<VideoItem>)> {
@@ -26,18 +31,22 @@ pub async fn fetch_source(url: &str) -> Result<(String, Vec<VideoItem>)> {
         .kill_on_drop(true)
         .output()
         .await
-        .with_context(|| format!("failed to run `{}` (is it installed and on PATH?)", yt_dlp_bin()))?;
+        .with_context(|| format!("failed to run `{}`", yt_dlp_bin()))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let msg = stderr.trim();
         if msg.is_empty() {
-            return Err(anyhow!("yt-dlp exited with status {:?}", output.status.code()));
+            return Err(anyhow!(
+                "yt-dlp exited with status {:?}",
+                output.status.code()
+            ));
         }
         return Err(anyhow!("{msg}"));
     }
 
-    let value: Value = serde_json::from_slice(&output.stdout).context("invalid JSON from yt-dlp")?;
+    let value: Value =
+        serde_json::from_slice(&output.stdout).context("invalid JSON from yt-dlp")?;
     parse_source(&value, url)
 }
 
@@ -50,28 +59,28 @@ fn parse_source(value: &Value, fallback_url: &str) -> Result<(String, Vec<VideoI
         .unwrap_or(fallback_url)
         .to_string();
 
-    // Playlist/channel: entries present.
     if let Some(entries) = value.get("entries").and_then(|v| v.as_array()) {
-        let mut flat: Vec<&Value> = Vec::new();
+        let mut flat = Vec::new();
         for entry in entries {
             flatten_entry(entry, &mut flat, 0);
         }
-        let mut items = Vec::new();
+
         let mut seen = std::collections::HashSet::new();
+        let mut items = Vec::new();
         for entry in flat {
-            if let Some(item) = parse_entry(entry, &source_title) {
-                if seen.insert(item.id.clone()) {
-                    items.push(item);
-                }
+            if let Some(item) = parse_entry(entry, &source_title)
+                && seen.insert(item.id.clone())
+            {
+                items.push(item);
             }
         }
+
         if items.is_empty() {
             return Err(anyhow!("no videos found in source"));
         }
         return Ok((source_title, items));
     }
 
-    // Single video.
     if let Some(item) = parse_entry(value, &source_title) {
         return Ok((source_title, vec![item]));
     }
@@ -80,12 +89,10 @@ fn parse_source(value: &Value, fallback_url: &str) -> Result<(String, Vec<VideoI
 }
 
 fn flatten_entry<'a>(v: &'a Value, out: &mut Vec<&'a Value>, depth: usize) {
-    // Guard against weird deep nesting.
     if depth > 2 {
         out.push(v);
         return;
     }
-    // If this object itself contains entries, it's a container (playlist/tab), recurse.
     if let Some(entries) = v.get("entries").and_then(|e| e.as_array()) {
         for e in entries {
             flatten_entry(e, out, depth + 1);
@@ -106,7 +113,6 @@ fn parse_entry(v: &Value, source_title: &str) -> Option<VideoItem> {
         return None;
     }
 
-    // Skip non-video containers that slipped through.
     let t = v.get("_type").and_then(|x| x.as_str()).unwrap_or("");
     if t == "playlist" || t == "multi_video" {
         return None;
@@ -145,12 +151,16 @@ fn parse_entry(v: &Value, source_title: &str) -> Option<VideoItem> {
             }
         });
 
-    // If url ended up being just an id-like string (flat playlist sometimes gives id in url), fix it.
     let url = if url.starts_with("http://") || url.starts_with("https://") {
         url
     } else {
         format!("https://www.youtube.com/watch?v={url}")
     };
 
-    Some(VideoItem { id, title, channel, url })
+    Some(VideoItem {
+        id,
+        title,
+        channel,
+        url,
+    })
 }

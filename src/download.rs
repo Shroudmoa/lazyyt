@@ -1,13 +1,16 @@
 use crate::config::Config;
 use crate::youtube::VideoItem;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinHandle;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobStatus {
     Queued,
     Downloading,
@@ -16,19 +19,21 @@ pub enum JobStatus {
     Canceled,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadJob {
     pub video: VideoItem,
+    pub preset: String,
     pub status: JobStatus,
-    pub progress: f64, // 0.0..100.0
+    pub progress: f64,
     pub message: String,
     pub output: Option<PathBuf>,
 }
 
 impl DownloadJob {
-    pub fn new(video: VideoItem) -> Self {
+    pub fn new(video: VideoItem, preset: String) -> Self {
         Self {
             video,
+            preset,
             status: JobStatus::Queued,
             progress: 0.0,
             message: "queued".to_string(),
@@ -38,53 +43,138 @@ impl DownloadJob {
 }
 
 #[derive(Debug, Clone)]
+pub struct QueueItem {
+    pub video: VideoItem,
+    pub preset: String,
+}
+
+#[derive(Debug, Clone)]
 pub enum DownloadEvent {
-    Started { id: String },
-    Progress { id: String, percent: f64, line: String },
-    Log { id: String, line: String },
-    Finished { id: String, output: Option<PathBuf> },
-    Failed { id: String, error: String },
+    Started {
+        id: String,
+    },
+    Progress {
+        id: String,
+        percent: f64,
+        line: String,
+    },
+    Log {
+        id: String,
+        line: String,
+    },
+    Finished {
+        id: String,
+        output: Option<PathBuf>,
+    },
+    Failed {
+        id: String,
+        error: String,
+    },
+    Canceled {
+        id: String,
+    },
+}
+
+pub type Handles = Arc<Mutex<HashMap<String, JoinHandle<()>>>>;
+pub type CancelSet = Arc<Mutex<HashSet<String>>>;
+
+pub fn new_controls() -> (Handles, CancelSet) {
+    (
+        Arc::new(Mutex::new(HashMap::new())),
+        Arc::new(Mutex::new(HashSet::new())),
+    )
+}
+
+fn canceled(canceled: &CancelSet, id: &str) -> bool {
+    canceled.lock().map(|s| s.contains(id)).unwrap_or(false)
 }
 
 fn yt_dlp_bin() -> &'static str {
-    if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" }
+    if cfg!(windows) {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    }
 }
 
 pub fn spawn_workers(
     config: Config,
-    mut rx: mpsc::Receiver<VideoItem>,
+    mut rx: mpsc::Receiver<QueueItem>,
     event_tx: mpsc::UnboundedSender<DownloadEvent>,
+    handles: Handles,
+    canceled_set: CancelSet,
 ) {
     let sem = Arc::new(Semaphore::new(config.concurrent_downloads.max(1)));
     let config = Arc::new(config);
+
     tokio::spawn(async move {
-        while let Some(video) = rx.recv().await {
+        while let Some(item) = rx.recv().await {
+            let id = item.video.id.clone();
+            if canceled(&canceled_set, &id) {
+                let _ = event_tx.send(DownloadEvent::Canceled { id });
+                continue;
+            }
+
             let permit = match sem.clone().acquire_owned().await {
                 Ok(p) => p,
                 Err(_) => break,
             };
+
+            if canceled(&canceled_set, &id) {
+                let _ = event_tx.send(DownloadEvent::Canceled { id });
+                continue;
+            }
+
             let cfg = config.clone();
             let tx = event_tx.clone();
-            tokio::spawn(async move {
-                let id = video.id.clone();
-                let _ = tx.send(DownloadEvent::Started { id: id.clone() });
-                match run_download(&cfg, &video, &tx).await {
+            let task_handles = handles.clone();
+            let task_canceled = canceled_set.clone();
+            let task_id = id.clone();
+
+            let handle = tokio::spawn(async move {
+                if canceled(&task_canceled, &task_id) {
+                    let _ = tx.send(DownloadEvent::Canceled {
+                        id: task_id.clone(),
+                    });
+                    return;
+                }
+
+                let _ = tx.send(DownloadEvent::Started {
+                    id: task_id.clone(),
+                });
+                match run_download(&cfg, &item, &tx).await {
                     Ok(output) => {
-                        let _ = tx.send(DownloadEvent::Finished { id, output });
+                        let _ = tx.send(DownloadEvent::Finished {
+                            id: task_id.clone(),
+                            output,
+                        });
                     }
                     Err(e) => {
-                        let _ = tx.send(DownloadEvent::Failed { id, error: e.to_string() });
+                        if !canceled(&task_canceled, &task_id) {
+                            let _ = tx.send(DownloadEvent::Failed {
+                                id: task_id.clone(),
+                                error: e.to_string(),
+                            });
+                        }
                     }
+                }
+
+                if let Ok(mut map) = task_handles.lock() {
+                    map.remove(&task_id);
                 }
                 drop(permit);
             });
+
+            if let Ok(mut map) = handles.lock() {
+                map.insert(id, handle);
+            }
         }
     });
 }
 
 async fn run_download(
     config: &Config,
-    video: &VideoItem,
+    item: &QueueItem,
     event_tx: &mpsc::UnboundedSender<DownloadEvent>,
 ) -> Result<Option<PathBuf>> {
     let out_dir = config.expanded_download_dir();
@@ -93,24 +183,19 @@ async fn run_download(
 
     let output_template = out_dir.join(&config.file_template);
     let mut args: Vec<String> = vec![
-        "--newline".into(),
-        "--progress".into(),
-        "--no-playlist".into(),
-        "--ignore-errors".into(), // don't fail whole batch on minor issues; we still check status
-        "-o".into(),
+        "--newline".to_string(),
+        "--progress".to_string(),
+        "--no-playlist".to_string(),
+        "--no-warnings".to_string(),
+        "-o".to_string(),
         output_template.to_string_lossy().to_string(),
-        "--print".into(),
-        "after_move:LAZYT_OUT:%(filepath)s".into(),
+        "--print".to_string(),
+        "after_move:LAZYT_OUT:%(filepath)s".to_string(),
     ];
-    // sensible defaults: best video+audio, merge mp4 when possible
-    if !config.ytdlp_args.iter().any(|a| a == "-f" || a == "--format") {
-        args.push("-f".into());
-        args.push("bv*+ba/b".into());
-    }
-    for a in &config.ytdlp_args {
-        args.push(a.clone());
-    }
-    args.push(video.url.clone());
+
+    args.extend(config.preset_args(&item.preset));
+    args.extend(config.ytdlp_args.iter().cloned());
+    args.push(item.video.url.clone());
 
     let mut cmd = Command::new(yt_dlp_bin());
     cmd.args(&args)
@@ -118,20 +203,21 @@ async fn run_download(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = cmd.spawn().with_context(|| format!("failed to start {}", yt_dlp_bin()))?;
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to start {}", yt_dlp_bin()))?;
     let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
     let stderr = child.stderr.take().ok_or_else(|| anyhow!("no stderr"))?;
 
-    let id = video.id.clone();
+    let id = item.video.id.clone();
     let tx_out = event_tx.clone();
     let id_out = id.clone();
     let out_task = tokio::spawn(async move {
         let mut lines = BufReader::new(stdout).lines();
-        let mut last_path: Option<PathBuf> = None;
+        let mut last_path = None;
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(path) = line.strip_prefix("LAZYT_OUT:") {
-                let p = PathBuf::from(path.trim());
-                last_path = Some(p);
+                last_path = Some(PathBuf::from(path.trim()));
                 continue;
             }
             if let Some(percent) = parse_percent(&line) {
@@ -182,13 +268,11 @@ async fn run_download(
 }
 
 fn parse_percent(line: &str) -> Option<f64> {
-    // typical: [download]  42.3% of ...
     let line = line.trim();
     if !line.starts_with("[download]") {
         return None;
     }
     let rest = line.trim_start_matches("[download]").trim();
-    let pct_str = rest.split_whitespace().next()?;
-    let pct_str = pct_str.strip_suffix('%')?;
-    pct_str.parse::<f64>().ok()
+    let pct = rest.split_whitespace().next()?.strip_suffix('%')?;
+    pct.parse::<f64>().ok()
 }
